@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waymoth"
+dynamic = ["version"]
+description = "Point out controls on Hyprland, or propose one desktop action at a time for review."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Alex Evoy"}]
+dependencies = ["Pillow>=10.1"]
+
+[project.optional-dependencies]
+input = ["evdev"]
+
+[project.scripts]
+waymoth = "waymoth.cli:main"
+
+[tool.ruff.lint.isort]
+known-first-party = ["waymoth", "tests"]
+
+[tool.setuptools]
+packages = ["waymoth"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = {attr = "waymoth.__version__"}
+
+[tool.setuptools.package-data]
+waymoth = ["llm_bridge.mjs", "overlay_qml/*.qml"]

@@ -1,0 +1,2 @@
+include BENCHMARK.md SECURITY.md CONTRIBUTING.md
+include tests/*.py
