@@ -1,0 +1,10 @@
+# Local lessons: you drive
+
+A local lesson checks the selected window for progress instead of making the learner ask to continue after every step. It extends teach mode without adding input authority.
+
+- The CLI passes repeated triples (target label, confirmation line, detour line) to the existing start request. Allow only a small, validated list of printable text fields. No code, templates, file access, input instructions, model turns or approval actions in lessons. Reject mixing with `--point`, `--expect-text` or other modes. Old daemons must not silently reinterpret the request.
+- Pick binds one eligible window. Share must disclose repeated local OCR, no input and a 30-second limit. Show progress, time left and guidance in the reserved top strip. Mark a unique confident target briefly. Normal pointer use is expected only here. Stop, Pause, scope change, controller loss and timeout revoke observation; Continue needs Pick and Share again. Do not convert a running lesson into a model task.
+- Read all relevant labels in one Tesseract pass for each changed frame. Recheck pixels before showing advice or counting confirmation. Repeat evidence does not advance two steps. An explicit detour prompts a correction. Contradictory, ambiguous or missing evidence never means success. Keep only necessary state. No OCR transcript in logs or provider calls.
+- Prove the flow with a synthetic print task: choose Portrait instead of Landscape, return, open the preview and check the app's own state separately. Exercise scope changes, duplicate evidence, interruption, unchanged frames, timeout, provider isolation and pointer movement. Keep the Enable-to-Delete rejection in the offline walkthrough. Use real offscreen Qt output for product evidence. Keep Flow artwork separate.
+
+Limits: exact text is not a semantic app API. This cannot teach arbitrary unseen software, prove persistence or observe sensitive windows safely. No live devices, new permissions or networked inference in the tests.

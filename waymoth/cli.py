@@ -83,11 +83,14 @@ def cmd_run(c, args) -> int:
         return 2
     c.ensure_daemon()
     opts = {
-        "mode": args.mode,
+        "mode": args.mode or ("teach" if args.coach else "show"),
+        "coach": args.coach,
         "dry_run": args.dry_run,
         "no_overlay": args.no_overlay,
         "expect_text": args.expect_text,
         "point": args.point,
+        "lesson": args.lesson,
+        "local_only": args.local_only,
     }
     if args.model:
         opts["model"] = args.model
@@ -485,15 +488,35 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser(
+        "demo", help="try a hands-on lesson offline, with no screen or service"
+    )
     p = sub.add_parser("run", help="start a task session")
     p.add_argument("instruction", nargs="+")
     p.add_argument(
         "--model", help="require this configured model; never switch at runtime"
     )
     p.add_argument(
-        "--mode", choices=MODES, default="show", help="default: show (no input)"
+        "--mode", choices=MODES, help="default: show, or teach with --coach (no input)"
+    )
+    p.add_argument(
+        "--coach",
+        choices=config.PROVIDERS,
+        help="teach from one shared image using this configured provider, then check progress locally for 30s",
+    )
+    p.add_argument(
+        "--local-only",
+        action="store_true",
+        help="never use a model, even on a miss or after a correction",
     )
     p.add_argument("--point", help="local only: highlight one exact visible line")
+    p.add_argument(
+        "--lesson",
+        nargs=3,
+        action="append",
+        metavar=("TARGET", "SUCCESS", "DETOUR"),
+        help="teach mode only: check three exact lines locally for 30s; repeat for more steps",
+    )
     p.add_argument(
         "--expect-text",
         help="check a unique visible line locally before each model turn",
@@ -646,6 +669,10 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_mcp)
 
     args = ap.parse_args(argv)
+    if args.cmd == "demo":
+        from .demo import practice
+
+        return practice()
     c = Client()
     try:
         return int(args.func(c, args) or 0)

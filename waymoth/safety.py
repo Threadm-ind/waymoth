@@ -60,8 +60,11 @@ class Target:
             raise Unsafe("Outside the shared area")
         return x, y
 
-    def photo(self):
+    def photo(self, *, allowed=None):
         self.check()
+        # Scope checks can block. Don't start a new grab after consent has ended.
+        if allowed is not None and not allowed():
+            return None, None
         data = capture.grab_region(self.region)
         self.check()
         return data, hashlib.blake2s(data, digest_size=16).digest()

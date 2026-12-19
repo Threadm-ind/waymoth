@@ -393,7 +393,13 @@ class Sessions(unittest.TestCase):
                 self.assertNotIn("nonce", json.dumps(st))
                 self.assertFalse(mcp.call_tool("waymoth_pause", {})["isError"])
                 self.assertFalse(mcp.call_tool("waymoth_stop", {})["isError"])
-                self.assertFalse(app.clicks)
+                res = mcp.call_tool(
+                    "waymoth_run", {"instruction": "Find Print", "local_only": True}
+                )
+                self.assertTrue(res["structuredContent"]["session"]["local_only"])
+                press(d)
+                self.assertEqual(d.session["state"], "error")
+                self.assertFalse(d.session["metrics"]["requests"] or app.clicks)
 
 
 class InputTests(unittest.TestCase):
@@ -433,6 +439,27 @@ class InputTests(unittest.TestCase):
 
 
 class OpticalTests(unittest.TestCase):
+    def test_moved_point_with_real_recogniser(self):
+        frames = []
+        for x in (32, 332):
+            image = Image.new("RGB", (800, 450), "white")
+            ImageDraw.Draw(image).text(
+                (x, 100), "Print preview", fill="black", font_size=28
+            )
+            buf = io.BytesIO()
+            image.save(buf, "PNG")
+            frames.append(buf.getvalue())
+        with (
+            rig(real_ocr=True) as (d, app),
+            patch.object(capture, "grab_region", side_effect=[*frames, frames[-1]]),
+        ):
+            start(d, app, mode="show", point="Print preview")
+            d._actor_turn(d._session_gen)
+            (mark,) = d.overlay.state["items"]
+            self.assertTrue(328 <= mark["x"] <= 340)
+            self.assertTrue(180 <= mark["y"] <= 195)
+            self.assertFalse(app.clicks or d.session["metrics"]["requests"])
+
     def test_real_ocr_small_generated_target_and_duplicate(self):
         image = Image.new("RGB", (450, 150), "white")
         draw = ImageDraw.Draw(image)

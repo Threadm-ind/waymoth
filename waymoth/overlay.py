@@ -102,6 +102,12 @@ class Overlay:
         self._mutate(
             visible=True,
             status=status,
+            reroute=False,
+            practising=False,
+            lesson_complete=False,
+            progress=0,
+            why=False,
+            explaining=False,
             task=task,
             model=model,
             say=None,
@@ -110,13 +116,39 @@ class Overlay:
             output="",
         )
 
-    def set_status(self, status: str, **extra) -> None:
-        self._mutate(status=status, **extra)
+    def set_status(
+        self,
+        status: str,
+        *,
+        practising=False,
+        reroute=False,
+        why=False,
+        explaining=False,
+        lesson_complete=False,
+        progress=0,
+        **extra,
+    ) -> None:
+        self._mutate(
+            status=status,
+            practising=practising,
+            reroute=reroute,
+            lesson_complete=lesson_complete,
+            progress=progress,
+            why=why,
+            explaining=explaining,
+            **extra,
+        )
 
     def hide(self) -> None:
         self._mutate(
             visible=False,
             status="idle",
+            reroute=False,
+            practising=False,
+            lesson_complete=False,
+            progress=0,
+            why=False,
+            explaining=False,
             task="",
             listening=False,
             say=None,

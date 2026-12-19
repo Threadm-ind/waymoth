@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import subprocess
+import time
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -63,28 +64,111 @@ def grab_region(region) -> bytes:
 
 def exact_line(data: bytes, expected: str):
     """Local opt-in OCR. No fuzzy matches, ambiguous references or text dumps."""
-    result = subprocess.run(
-        ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
-        input=data,
-        capture_output=True,
-        timeout=4,
-        check=True,
-    )
+    return exact_lines(data, {expected}).get(expected)
+
+
+def _ocr(data, cancel):
+    cmd = ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"]
+    with subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as proc:
+        deadline = time.monotonic() + 4
+        try:
+            while not cancel or not cancel.is_set():
+                try:
+                    output, _ = proc.communicate(data, timeout=0.05 if cancel else 4)
+                    if proc.returncode:
+                        raise RuntimeError("Local OCR failed")
+                    return output
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    data = None  # communicate resumes the same pipe write
+            return b""
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+
+def _words(data, cancel):
     lines = {}
     for word in csv.DictReader(
-        io.StringIO(result.stdout.decode()), delimiter="\t", quoting=csv.QUOTE_NONE
+        io.StringIO(_ocr(data, cancel).decode()), delimiter="\t", quoting=csv.QUOTE_NONE
     ):
         if word["level"] == "5" and word["text"]:
             key = tuple(word[k] for k in ("block_num", "par_num", "line_num"))
             lines.setdefault(key, []).append(word)
-    matches = [
-        words
-        for words in lines.values()
-        if " ".join(w["text"] for w in words) == expected
-    ]
-    if len(matches) != 1 or min(float(w["conf"]) for w in matches[0]) < 85:
+    return lines.values()
+
+
+def _confident(word):
+    return 85 <= float(word["conf"]) <= 100
+
+
+def exact_lines(data, labels, cancel=None, *, tabs=None):
+    """Return strict matches only. Optionally collect separate teaching candidates."""
+    lines = _words(data, cancel)
+    if tabs is not None:
+        _tab_candidates(lines, labels, tabs)
+    matches = {}
+    for words in lines:
+        text = " ".join(w["text"] for w in words)
+        if text not in labels:
+            continue
+        if text in matches or not all(_confident(w) for w in words):
+            matches[text] = None
+        else:
+            matches[text] = _bounds(words)
+    return matches
+
+
+def _tab_candidates(lines, labels, tabs):
+    # A divider can make OCR group neighbouring controls into a single line.
+    # Never extract a word from a phrase or choose between repeated tokens.
+    seen = set()
+    for words in lines:
+        for i, word in enumerate(words):
+            text = word["text"]
+            if text not in labels or len(text) < 3 or not text.isalnum():
+                continue
+            isolated = (
+                len(words) > 1
+                and (i == 0 or words[i - 1]["text"] == "|")
+                and (i == len(words) - 1 or words[i + 1]["text"] == "|")
+            )
+            if text in seen and (isolated or text in tabs):
+                tabs[text] = None
+            elif isolated:
+                bounds = _bounds([word])
+                if 6 <= bounds["height"] <= 20 and 6 <= bounds["width"] <= 240:
+                    tabs[text] = bounds
+            seen.add(text)
+
+
+def tab_hint(data, label, box, cancel, *, allowed):
+    """Re-read one small candidate from the same frame. Return original coordinates."""
+    x, y, w, h = (box[k] for k in ("left", "top", "width", "height"))
+    left, top = x - h // 2, y - h // 3
+    right, bottom = x + w + h // 2, y + h + h // 3
+    with Image.open(io.BytesIO(data)) as image:
+        if left < 0 or top < 0 or right > image.width or bottom > image.height:
+            return None
+        crop = image.crop((left, top, right, bottom)).convert("RGB")
+    buf = io.BytesIO()
+    crop.resize((3 * crop.width, 3 * crop.height), Image.Resampling.LANCZOS).save(
+        buf, "PNG"
+    )
+    if not allowed():
         return None
-    words, bounds = matches[0], {}
+    words = [word for line in _words(buf.getvalue(), cancel) for word in line]
+    if len(words) == 1 and words[0]["text"] == label and _confident(words[0]):
+        return box
+    return None
+
+
+def _bounds(words):
+    bounds = {}
     for axis, field in [("left", "width"), ("top", "height")]:
         start = min(int(w[axis]) for w in words)
         bounds[axis] = start

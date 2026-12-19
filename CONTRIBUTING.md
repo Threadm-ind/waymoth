@@ -8,8 +8,14 @@ Use Python 3.11+ with Pillow 10.1+ and `evdev` (the `input` extra), Node.js, Tes
 
 ```sh
 python3 -W default -m unittest discover -s tests
-python3 -m tests.idle
+python3 -m tests.test_boundaries
 ```
+
+For [local lessons](docs/lessons.md), run `python3 -m tests.print_lesson` with PySide6, DejaVu Sans and English Tesseract data. Add a case that proves the result from app state rather than a model reply. Keep generated artwork out of product captures. If a test checks canonical paths, use a resolved temporary directory rather than a symlink.
+
+## Optional process check
+
+Run `python3 -m tests.idle` only when you want to exercise process startup and teardown.
 
 The idle probe launches a private dry-run daemon with no overlay, checks CLI and MCP responses, and shuts down only that daemon. Do not test on real accounts or attach recordings of a personal desktop. Report the version, relevant package versions and the smallest synthetic case that reproduces the issue. Report security issues [privately](SECURITY.md#reporting-a-suspected-vulnerability).
 

@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import __version__
+from . import __version__, config
 from .client import Client
 from .safety import MODES
 
@@ -48,6 +48,15 @@ TOOLS = [
             "wait_seconds": NUM,
             "max_steps": {"type": "integer"},
             "cursor_speed": NUM,
+            "coach": {
+                **TEXT,
+                "enum": list(config.PROVIDERS),
+                "description": "Teach only: one invited image to this configured provider, then 30s local OCR. No input.",
+            },
+            "local_only": {
+                "type": "boolean",
+                "description": "Require a local command or point. Refuse model use even after corrections.",
+            },
             "point": {
                 **TEXT,
                 "description": "Local-only show mode. Highlight a unique line without model use.",
@@ -143,6 +152,8 @@ def _summary(st):
         "state",
         "phase",
         "mode",
+        "local_only",
+        "coach",
         "target",
         "reason",
         "awaiting_user",

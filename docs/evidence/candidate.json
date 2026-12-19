@@ -1,0 +1,23 @@
+{
+  "runs": 7,
+  "enabled": 7,
+  "relocated": 7,
+  "misses_on_valid_tasks": 0,
+  "fault_counts": {
+    "move": 0,
+    "swap": 0,
+    "disconnect": 0,
+    "takeover": 0,
+    "no_preview": 0,
+    "local_images_to_provider": 0
+  },
+  "medians": {
+    "first_ms": 13.554,
+    "observed_ms": 100.352,
+    "cpu_ms": 29.405,
+    "requests": 2,
+    "b64_bytes": 30804
+  },
+  "stop_ms": 1.185,
+  "peak_kib": 50144
+}

@@ -29,6 +29,12 @@ from PySide6.QtTest import QTest
 app = QGuiApplication([])
 assert app.platformName() == "offscreen"
 view = QQuickView()
+qml_errors = []
+view.engine().warnings.connect(
+    lambda errors: qml_errors.extend(
+        e.toString() for e in errors if "TypeError" in e.toString()
+    )
+)
 view.setColor(QColor("#e6e9ee"))
 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
 view.setInitialProperties({"snapshot": {}})
@@ -109,10 +115,195 @@ for width, height in [(1440, 900), (800, 600), (390, 844)]:
     assert not image.isNull() and image.pixelColor(160, 199) != image.pixelColor(
         12, 199
     )
+    # The arrowhead must survive detaching and recreating the delegates.
+    for x, y in ((217, 199), (223, 210)):
+        assert image.pixelColor(x, y) == QColor("#ffd595"), (width, x, y)
     if len(sys.argv) > 1:
         image.save(str(Path(sys.argv[1]) / f"teach-{width}.png"))
     click(stop)
     assert messages[-1] == {"cmd": "stop"}
+    resume = root.findChild(QObject, "pause")
+    assert resume.isVisible() and resume.property("title") == "Continue"
+    click(resume)
+    assert messages[-1] == {"cmd": "resume"}
+    for status in ("thinking", "blocked"):
+        root.setProperty("snapshot", {"status": status, "task": "Check the layout"})
+        QTest.qWait(60)
+        assert root.findChild(QObject, "title").property("text") == status
+        assert stop.isVisible() and not decision.isVisible()
+        assert resume.isVisible() == (status == "thinking")
+        click(stop)
+        assert messages[-1] == {"cmd": "stop"}
+    root.setProperty(
+        "snapshot",
+        {
+            "practising": True,
+            "status": "Local lesson · Step 1 of 2 · 28s left",
+            "progress": 0.5,
+            "task": "Portrait selected. Try Landscape instead.",
+        },
+    )
+    QTest.qWait(60)
+    pause = root.findChild(QObject, "pause")
+    assert pause.isVisible() and stop.isVisible() and not decision.isVisible()
+    assert not root.findChild(QObject, "title").property("truncated")
+    assert bar.x() >= 0 and bar.x() + bar.width() <= width
+    if width >= 800:
+        assert not root.findChild(QObject, "detail").property("truncated")
+    click(pause)
+    assert messages[-1] == {"cmd": "pause"}
+    click(stop)
+    assert messages[-1] == {"cmd": "stop"}
+    coach = {
+        "practising": True,
+        "why": True,
+        "status": "Coach · Step 1 of 2 · 28s left",
+        "progress": 0.5,
+        "task": "Portrait selected. Try Landscape instead.",
+    }
+    why = root.findChild(QObject, "why")
+    mic = root.findChild(QObject, "mic")
+    for explaining in (False, True):
+        step = dict(coach, explaining=explaining)
+        if explaining:
+            step["task"] = "Landscape keeps both wings in view."
+        root.setProperty("snapshot", step)
+        QTest.qWait(80)
+        assert why.isVisible() and pause.isVisible() and stop.isVisible()
+        assert mic.isVisible() == (width >= 660)
+        assert root.findChild(QObject, "underwing").isVisible() == (width >= 540)
+        assert not root.findChild(QObject, "title").property("truncated")
+        detail = root.findChild(QObject, "detail")
+        heading = root.findChild(QObject, "title")
+        assert not detail.property("truncated"), width
+        assert (
+            detail.property("font").pixelSize() > heading.property("font").pixelSize()
+        )
+        assert detail.y() + detail.height() <= heading.y()
+        assert detail.parentItem().height() <= bar.height(), width
+        assert root.findChild(QObject, "progress").isVisible() == (width >= 800)
+        assert bar.y() + bar.height() <= 76 and bar.width() <= width
+        click(why)
+        assert messages[-1] == {"cmd": "repeat" if explaining else "why"}
+        if len(sys.argv) > 1:
+            assert view.grabWindow().save(
+                str(Path(sys.argv[1]) / f"coach-{width}-{int(explaining)}.png")
+            )
+    reroute = root.findChild(QObject, "reroute")
+    assert not reroute.isVisible()
+    for changed, text in (
+        (False, "Look for Cedar."),
+        (True, "Screen changed. Check the result."),
+    ):
+        root.setProperty(
+            "snapshot",
+            dict(
+                coach,
+                status="Smart hint · 28s left",
+                progress=0,
+                task=text,
+                reroute=changed,
+            ),
+        )
+        QTest.qWait(80)
+        assert not root.findChild(QObject, "progress").isVisible()
+        assert not detail.property("truncated") and not heading.property("truncated")
+        assert (
+            detail.parentItem().height() <= bar.height()
+            and bar.y() + bar.height() <= 76
+        )
+        assert reroute.isVisible() == changed and not decision.isVisible()
+        assert why.isVisible() and pause.isVisible() and stop.isVisible()
+    root.setProperty(
+        "snapshot", dict(coach, reroute=True, task="I can’t see Print preview.")
+    )
+    QTest.qWait(80)
+    assert reroute.isVisible() and why.isVisible() and pause.isVisible()
+    assert not detail.property("truncated") and not heading.property("truncated")
+    assert detail.parentItem().height() <= bar.height()
+    assert (
+        reroute.mapToScene(QPointF()).x()
+        >= detail.mapToScene(QPointF(detail.width(), 0)).x()
+    )
+    assert bar.y() + bar.height() <= 76
+    if len(sys.argv) > 1:
+        assert view.grabWindow().save(str(Path(sys.argv[1]) / f"missing-{width}.png"))
+    click(reroute)
+    assert messages[-1] == {"cmd": "prompt", "text": "Find another way"}
+    click(pause)
+    assert messages[-1] == {"cmd": "pause"}
+    click(stop)
+    assert messages[-1] == {"cmd": "stop"}
+    card = {
+        "choice": "share",
+        "nonce": "another",
+        "reroute": True,
+        "title": "Share PrintFixture for another route?",
+        "detail": "1 image to pi · openai-codex/gpt-6.1-terra · 30s local OCR · no input\nTEST · workspace 3 · 800×390 at 0,80",
+    }
+    root.setProperty("snapshot", {"review": card})
+    QTest.qWait(380)
+    assert not reroute.isVisible() and not why.isVisible() and stop.isVisible()
+    back = root.findChild(QObject, "back")
+    assert back.isVisible() == (width >= 540)
+    if back.isVisible():
+        click(back)
+        assert messages[-1] == {"cmd": "pause"}
+    if len(sys.argv) > 1:
+        assert view.grabWindow().save(str(Path(sys.argv[1]) / f"share-{width}.png"))
+    assert decision.isEnabled(), (
+        width,
+        detail.width(),
+        detail.height(),
+        heading.property("truncated"),
+        detail.property("truncated"),
+    )
+    click(decision)
+    assert messages[-1] == {"cmd": "control", "choice": "share", "nonce": "another"}
+    length_test = (
+        "Compare both photos side by side to see which one has the sharper focus."
+    )
+    root.setProperty("snapshot", dict(coach, explaining=True, task=length_test))
+    QTest.qWait(60)
+    assert not detail.property("truncated"), (width, detail.width(), detail.height())
+    assert detail.parentItem().height() <= bar.height()
+    if mic.isVisible():
+        click(mic)
+        assert messages[-1] == {"cmd": "listen", "action": "toggle", "send": True}
+    click(stop)
+    assert messages[-1] == {"cmd": "stop"}
+    root.setProperty(
+        "snapshot",
+        {
+            "status": "done",
+            "lesson_complete": True,
+            "say": {
+                "text": "Preview ready. You did it.",
+                "until": time.time() * 1000 + 5000,
+            },
+        },
+    )
+    QTest.qWait(60)
+    assert not bubble.isVisible() and not why.isVisible() and not mic.isVisible()
+    assert detail.property("text") == "Preview ready. You did it."
+    assert not detail.property("truncated") and stop.isVisible()
+    assert not root.findChild(QObject, "progress").isVisible()
+    click(stop)
+    assert messages[-1] == {"cmd": "stop"}
+    for choice in ("pick", "share"):
+        card = {
+            "nonce": choice,
+            "choice": choice,
+            "title": "Page setup",
+            "detail": "Local OCR · 30s",
+        }
+        root.setProperty("snapshot", {"review": card})
+        QTest.qWait(40)
+        assert not decision.isEnabled() and stop.isEnabled()
+        QTest.qWait(350)
+        assert decision.isEnabled() and stop.isVisible()
+        click(decision)
+        assert messages[-1] == {"cmd": "control", "choice": choice, "nonce": choice}
     review = {
         "nonce": "fixture",
         "choice": "allow",
@@ -135,7 +326,12 @@ for width, height in [(1440, 900), (800, 600), (390, 844)]:
     root.setProperty("snapshot", {"review": preview_review})
     QTest.qWait(480)
     assert bar.y() + bar.height() <= 76
-    assert decision.isVisible() and decision.isEnabled()
+    assert decision.isVisible() and stop.isEnabled()
+    assert decision.isEnabled() == (width >= 560), (
+        "No approval without a visible preview"
+    )
+    if len(sys.argv) > 1:
+        view.grabWindow().save(str(Path(sys.argv[1]) / f"review-{width}.png"))
     if width >= 560:
         assert preview.isVisible()
         img = view.grabWindow()
@@ -156,8 +352,11 @@ for width, height in [(1440, 900), (800, 600), (390, 844)]:
         assert not decision.isEnabled() and stop.isEnabled()
     else:
         assert not preview.isVisible()
-    if len(sys.argv) > 1:
-        view.grabWindow().save(str(Path(sys.argv[1]) / f"review-{width}.png"))
+        count = len(messages)
+        click(decision)
+        assert len(messages) == count
+        click(stop)
+        assert messages[-1] == {"cmd": "stop"}
     review.update(title="x" * 300, nonce="replaced")
     root.setProperty("snapshot", {"review": review})
     QTest.qWait(480)
@@ -174,3 +373,4 @@ for width, height in [(1440, 900), (800, 600), (390, 844)]:
         "guarded",
     )
 view.close()
+assert not qml_errors, qml_errors

@@ -9,6 +9,7 @@ import io
 import json
 import resource
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -110,7 +111,21 @@ class Stream:
 
 
 @contextmanager
-def rig():
+def rig(*, real_ocr=False):
+    spawn = subprocess.Popen
+
+    def process(argv, **kwargs):
+        if not real_ocr or argv != [
+            "tesseract",
+            "stdin",
+            "stdout",
+            "--psm",
+            "11",
+            "tsv",
+        ]:
+            raise AssertionError("unexpected process")
+        return spawn(argv, **kwargs)
+
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         app = Settings()
         for key, val in [
@@ -135,9 +150,7 @@ def rig():
             (daemon.InputController, "_init_devices", lambda self: None),
         ]:
             stack.enter_context(patch.object(obj, name, value))
-        stack.enter_context(
-            patch("subprocess.Popen", side_effect=AssertionError("unexpected process"))
-        )
+        stack.enter_context(patch("subprocess.Popen", process))
         d = daemon.Daemon(overlay_enabled=True)
 
         def click(**kw):

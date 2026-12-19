@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from . import __version__, capture, config, voice
 from .brain import Brain
 from .input_ctrl import InputController
+from .lesson import COACH_PROMPT, SECONDS, Lesson
 from .overlay import Overlay
 from .protocol import describe_action, normalize_actions, parse_local_command
 from .safety import MODES, PHYSICAL, Unsafe, clock, current_target, validate
@@ -98,9 +99,12 @@ class Daemon:
         self._cancel = threading.Event()
         self._executing = False
         self._review = self._proposal = self._target = self._previous = None
-        self._direct = self._once = self._voice = None
+        self._direct = self._once = self._voice = self._lesson = None
+        self._rerouting = False
+        self._plan_until = None
         self._last_action = self._anchor = self._dismiss = None
         self._local_consumed = False
+        self._shared_command = None
         self._local_once = False
         self._last_scroll = None
         self._waiting_for_change = False
@@ -164,7 +168,10 @@ class Daemon:
         self._cancel = threading.Event()
         self._session_gen += 1
         self._proposal = self._review = self._anchor = None
+        self._rerouting = False
+        self._plan_until = None
         self._previous = self._dismiss = None
+        self._shared_command = None
         self._local_once = False
         self._waiting_for_change = False
         self._wake.notify_all()
@@ -172,6 +179,8 @@ class Daemon:
     def _local_command(self):
         if (
             self._once
+            or self.session.get("coach")
+            or self._lesson
             or self._direct
             or self._point
             or self._expected
@@ -230,6 +239,8 @@ class Daemon:
             "title": title,
             "detail": detail,
         }
+        if self._rerouting:
+            review["reroute"] = True
         if preview:
             review["preview"] = preview
         self._review = (review, clock() + seconds)
@@ -254,7 +265,9 @@ class Daemon:
         self.session["target"] = ""
         self._request(
             "pick",
-            "Focus the target, then choose Pick",
+            "Pick the same window"
+            if self._rerouting
+            else "Focus the target, then choose Pick",
             "No secrets · "
             + (self._corrections[-1] if self._corrections else self.session["task"])[
                 :80
@@ -292,14 +305,39 @@ class Daemon:
                 )
                 for k, v in limits.items()
             }
-            expected = opts.get("expect_text") or ""
-            point = opts.get("point") or ""
+            expected = opts.get("expect_text", "")
+            point = opts.get("point", "")
             if not all(isinstance(v, str) and len(v) <= 150 for v in (expected, point)):
                 raise Unsafe("Expected a short visible line")
+            if "point" in opts and not point.strip():
+                raise Unsafe("Local point needs a non-empty line")
             if point and (mode != "show" or expected):
                 raise Unsafe(
                     "Local point requires show mode without an additional condition"
                 )
+            local_only = opts.get("local_only", False)
+            if type(local_only) is not bool or (local_only and expected):
+                raise Unsafe("Use local-only with a point, lesson or local command")
+            coach = opts.get("coach")
+            if coach is not None and (
+                coach not in config.PROVIDERS
+                or coach != s["provider"]
+                or mode != "teach"
+                or point
+                or expected
+                or local_only
+                or direct
+                or once
+                or opts.get("lesson") is not None
+            ):
+                raise Unsafe(
+                    "Coach needs teach mode alone and the provider configured at launch"
+                )
+            lesson = None
+            if opts.get("lesson") is not None:
+                if mode != "teach" or point or expected or direct or once:
+                    raise Unsafe("Local lessons require teach mode alone")
+                lesson = Lesson(opts["lesson"])
             values["frames"] = 1
             values["max_steps"] = int(values["max_steps"])
             self._controls()
@@ -307,7 +345,7 @@ class Daemon:
                 self._owner_fd = os.pidfd_open(opts["peer_pid"])
             self._invalidate()
             self._started = clock()
-            self._direct, self._once = direct, once
+            self._direct, self._once, self._lesson = direct, once, lesson
             self._expected, self._point = expected, point
             self._last_action = None
             self._local_consumed = False
@@ -319,6 +357,8 @@ class Daemon:
                 id=s["id"] + 1,
                 active=True,
                 mode=mode,
+                local_only=bool(local_only or point or lesson),
+                coach=coach,
                 task=instruction.strip(),
                 turns=0,
                 done_text="",
@@ -348,7 +388,7 @@ class Daemon:
             self._release_owner()
             if self._voice:
                 self._voice.stop_now()
-            self._voice = self._target = self._direct = self._once = None
+            self._voice = self._target = self._direct = self._once = self._lesson = None
             self._last_action = self._recording = self._last_scroll = None
             self._local_consumed = self._local_once = False
             self._point = self._expected = ""
@@ -382,6 +422,9 @@ class Daemon:
             "paused",
             review=None,
             items=self.overlay.state["items"] if keep else [],
+            task=self._lesson.hint
+            if self._lesson and self._lesson.why
+            else self.overlay.state["task"],
             say=self.overlay.state["say"] if keep else None,
         )
         if keep and self._target and self.overlay.state["items"]:
@@ -395,7 +438,11 @@ class Daemon:
             if self._voice or self._once or self._direct:
                 self.stop_session("cancelled")
             elif self.session["active"]:
-                self._pause("Paused. Continue from the current screen when ready.")
+                self._pause(
+                    "Continue to review the previous lesson locally."
+                    if self._rerouting
+                    else "Paused. Continue from the current screen when ready."
+                )
 
     def _work(self):
         self.session.update(
@@ -446,6 +493,63 @@ class Daemon:
             if command in ("resume", "continue", "carry on") and not mode:
                 self.resume_session()
                 return {"phase": "pick"}
+            if self.session.get("coach"):
+                if mode and mode != "teach":
+                    raise Unsafe(
+                        "A coach cannot change modes. Stop before starting a new task."
+                    )
+                # Only whole follow-ups are local. Extra words may change the goal.
+                follow_up = " ".join(command.replace("’", "'").split())
+                follow_up = follow_up.removeprefix("waymoth, ").removeprefix("waymoth ")
+                follow_up = follow_up.removeprefix("can you ")
+                lesson = self._lesson
+                if follow_up in ("i'm stuck", "i am stuck", "find another way"):
+                    if (
+                        self.session["phase"] not in ("practising", "waiting_user")
+                        or not lesson
+                        or not lesson.why
+                        or self.session["local_only"]
+                        or self.session["turns"] >= self.session["max_steps"]
+                    ):
+                        raise Unsafe(
+                            "No active coaching step or no planning turns left."
+                        )
+                    # Keep the checked lesson as a local fallback, never its consent.
+                    self._invalidate()
+                    self._rerouting = True
+                    self._pick()
+                    return {"phase": "pick"}
+                label = (
+                    lesson.steps[lesson.index][0].lower().replace("’", "'")
+                    if lesson and lesson.why
+                    else ""
+                )
+                if follow_up in (
+                    "why",
+                    "why this",
+                    "why this step",
+                    "explain that",
+                    "explain this step",
+                    f"why {label}",
+                ):
+                    return self._explain()
+                if follow_up in (
+                    "repeat",
+                    "repeat that",
+                    "show me again",
+                    "show that again",
+                    "where is it",
+                    "where is that",
+                    f"where is {label}",
+                    f"show me {label} again",
+                    "i can't see it",
+                    "i can't find it",
+                ):
+                    return self._explain(repeat=True)
+                # A new goal cannot reuse the plan, previous image or consent.
+                self._lesson = None
+            elif self._lesson:
+                raise Unsafe("Stop this local lesson before changing the task.")
             self._corrections.append(text)
             self._local_consumed = False
             self.add_event("user", kind="correction")
@@ -455,6 +559,28 @@ class Daemon:
             # A different client may have submitted the correction.
             self._pick()
             return {"phase": self.session["phase"]}
+
+    def _explain(self, repeat=False):
+        with self._wake:
+            lesson = self._lesson
+            phase = self.session["phase"]
+            if (
+                phase not in ("practising", "waiting_user")
+                or not lesson
+                or not lesson.why
+            ):
+                raise Unsafe("No coaching step to explain yet.")
+            lesson.explaining = not repeat
+            # The RPC never captures or draws from old coordinates. Let the next
+            # regular sample check the original window and current pixels first.
+            lesson.repeat_pending = repeat and phase == "practising"
+            message = lesson.hint if repeat else lesson.why
+            if phase == "practising":
+                self._show_step(lesson)
+            else:
+                self.overlay.say(message)
+            self.add_event("say", text=message)
+            return {"phase": phase, "text": message}
 
     def _finish(self, state, text="", error=""):
         self._invalidate()
@@ -470,7 +596,11 @@ class Daemon:
             reason=error,
         )
         s["metrics"]["elapsed_ms"] = round((clock() - self._started) * 1000, 1)
-        if self._target and self.overlay.state["items"]:
+        lesson_complete = bool(self._lesson and state == "done" and s["verified"])
+        if self._lesson:
+            self.overlay.clear_items()
+            self._lesson = None
+        elif self._target and self.overlay.state["items"]:
             self._anchor = (self._target, clock() + 8)
         self._dismiss = clock() + 11
         self._target = self._direct = self._once = self._last_action = None
@@ -481,6 +611,7 @@ class Daemon:
             state,
             review=None,
             task="verified text" if s["verified"] else "not verified",
+            lesson_complete=lesson_complete,
         )
         if error or text:
             self.overlay.say(error or text, 10)
@@ -495,7 +626,12 @@ class Daemon:
         except Unsafe as exc:
             with self._wake:
                 if self._live(gen):
-                    self._finish("error", error=str(exc))
+                    if self._rerouting:
+                        self._pause(
+                            "No new route. Continue with the previous lesson or Stop."
+                        )
+                    else:
+                        self._finish("error", error=str(exc))
 
     def control(self, nonce, choice):
         with self._wake:
@@ -520,24 +656,45 @@ class Daemon:
                 with self._wake:
                     if not self._live(gen):
                         return
+                    if (
+                        self._lesson
+                        and self._lesson.window
+                        and self._lesson.window != target
+                    ):
+                        raise Unsafe(
+                            "This lesson belongs to the original window. Start a new task here."
+                        )
                     self._target = target
                     x, y, w, h = target.region
+                    # Bind the route to the Share card, not a second parse after consent.
+                    self._shared_command = self._local_command()
+                    if s["local_only"] and not (
+                        self._point or self._lesson or self._shared_command
+                    ):
+                        raise Unsafe(
+                            "No local-only match. Check the command and mode. Nothing shared."
+                        )
                     route = (
                         "return image to caller"
                         if self._once
+                        else f"local OCR for {SECONDS}s · repeated checks · no input"
+                        if self._lesson and not self._rerouting
+                        else f"1 image to {s['coach']} · {s['model']} · {SECONDS}s local OCR · no input"
+                        if s["coach"]
                         else "local only"
-                        if self._direct or self._point or self._local_command()
+                        if self._direct or self._point or self._shared_command
                         else f"local Ollama · {s['model']}"
                         if s["provider"] == "ollama"
                         else f"send images to {s['model']} · {s['effort']}"
                         if s["provider"] == "pi"
                         else f"send images to {s['provider']} · {s['model']} · {s['effort']}"
                     )
-                    self._request(
-                        "share",
-                        f"{s['mode']} · {target.label} · visible {w}×{h} at {x},{y}",
-                        route,
-                    )
+                    title = f"{s['mode']} · {target.label} · visible {w}×{h} at {x},{y}"
+                    if s["coach"] and (not self._lesson or self._rerouting):
+                        purpose = "another route" if self._rerouting else "a lesson"
+                        title = f"Share {target.app} for {purpose}?"
+                        route += f"\n{target.output} · workspace {target.workspace} · {w}×{h} at {x},{y}"
+                    self._request("share", title, route)
             elif choice == "share":
                 target = self._target
                 target.check()
@@ -549,6 +706,10 @@ class Daemon:
                         raise Unsafe("Cannot confirm pointer")
                     self.input.expected_pos = pos
                     self._work()
+                    if self._rerouting:
+                        self._plan_until = clock() + SECONDS
+                    elif self._lesson:
+                        self._begin_practice(self._lesson)
             elif choice == "allow":
                 self._commit(gen)
             elif choice == "mic":
@@ -582,6 +743,10 @@ class Daemon:
             preview = (
                 capture.review_preview(data, self._target, proposal) if data else None
             )
+            if proposal["kind"] in ("click", "move", "drag", "scroll") and not preview:
+                raise Unsafe(
+                    "No target preview. Nothing sent. Select the window again."
+                )
             self._proposal = (proposal, digest, clock())
             self._request(
                 "allow",
@@ -680,9 +845,15 @@ class Daemon:
                 self._executing = False
                 self._wake.notify_all()
 
-    def _observe(self, target, cancel, previous):
+    def _observe(self, target, cancel, previous, deadline=None):
         start = clock()
-        data, digest = target.photo()
+        data, digest = target.photo(
+            allowed=lambda: (
+                not cancel.is_set() and (deadline is None or clock() < deadline)
+            )
+        )
+        if data is None:
+            raise Unsafe("Observation cancelled or expired.")
         if previous is not None:
             # Two matching observations after a change, or a bounded wait. Never
             # interpret stability as proof that an application succeeded.
@@ -723,7 +894,8 @@ class Daemon:
             {"data": base64.b64encode(frame).decode(), "mimeType": "image/jpeg"}
         ]
 
-    def _annotate(self, kind, params, target=None, ttl=8):
+    @staticmethod
+    def _annotation(kind, params, target=None):
         shape = params.get("shape", kind)
         if shape not in ("circle", "arrow", "box", "label"):
             raise Unsafe("Unknown shape")
@@ -739,12 +911,109 @@ class Daemon:
                 item[key] = bounded(params[key], 1, 8192)
         if shape == "label":
             item["text"] = str(params.get("text", ""))[:120]
+        return item
+
+    def _annotate(self, kind, params, target=None, ttl=8):
+        item = self._annotation(kind, params, target)
         self.overlay.annotate(item, ttl)
-        self.add_event("annotate", desc=shape)
+        self.add_event("annotate", desc=item["kind"])
 
     def _actor_turn(self, gen):
         with self._task_guard(gen):
             self._turn(gen)
+
+    def _show_step(self, lesson, marker=None):
+        # The file watcher may coalesce writes. Publish one complete snapshot.
+        if marker:
+            marker["until"] = int(time.time() * 1000) + 650
+        self.overlay.set_status(
+            lesson.heading,
+            task=lesson.why if lesson.explaining else lesson.hint,
+            items=[marker] if marker else [],
+            practising=True,
+            progress=0 if lesson.hint_only else (lesson.index + 1) / len(lesson.steps),
+            why=bool(lesson.why),
+            reroute=bool(
+                lesson.why
+                and lesson.digest
+                and not lesson.box
+                and self.session["turns"] < self.session["max_steps"]
+            ),
+            explaining=lesson.explaining,
+        )
+        if marker:
+            self.add_event("annotate", desc=marker["kind"])
+
+    def _begin_practice(self, lesson):
+        self._lesson = lesson
+        lesson.begin()
+        self.session["metrics"].update(ocr_scans=0, lesson_steps=lesson.index)
+        self.session["phase"] = "practising"
+        self._show_step(lesson)
+
+    def _practise(self, gen, lesson, target, cancel):
+        with self._wake:
+            if not self._live(gen):
+                return
+            repeat, lesson.repeat_pending = lesson.repeat_pending, False
+            previous_hint, previous_box = lesson.hint, lesson.box
+        started = clock()
+        reading = lesson.observe(target, cancel)
+        delay = 0.5
+        with self._wake:
+            if not self._live(gen):
+                return
+            if not self.overlay.alive():
+                self.stop_session("controls lost")
+                return
+            if clock() >= lesson.until:
+                self._pause("Lesson timed out. Continue to pick and share again.")
+                return
+            changed = lesson.accept(reading)
+            if self._rerouting:
+                # Nothing from the tentative plan is published before a stable match.
+                if not lesson.box or not lesson.why or clock() >= self._plan_until:
+                    raise Unsafe("No verified starting point.")
+                self._lesson = lesson
+                self._rerouting = False
+                self._plan_until = None
+                self.session["phase"] = "practising"
+            s = self.session
+            s["metrics"]["observe_ms"] = round((clock() - started) * 1000, 1)
+            s["metrics"]["ocr_scans"] = lesson.scans
+            s["metrics"]["lesson_steps"] = lesson.index
+            if not lesson.hint_only and lesson.index == len(lesson.steps):
+                s.update(
+                    verified=True,
+                    evidence="model-suggested lines seen by local OCR"
+                    if lesson.reasons
+                    else "unique visible lesson confirmations",
+                )
+                self._finish("done", lesson.hint)
+                return
+            new_hint = changed and lesson.hint != previous_hint
+            if new_hint:
+                self.add_event("say", text=lesson.hint)
+            # Identical pixels can reuse a verified box, never advance the lesson.
+            # A changed frame has already gone through OCR and a second capture.
+            marker = None
+            if (
+                lesson.box
+                and not lesson.explaining
+                and (repeat or new_hint or lesson.box != previous_box)
+            ):
+                box = lesson.box
+                x, y = max(0, box["left"] - 10), max(0, box["top"] - 7)
+                right = min(target.region[2], box["left"] + box["width"] + 10)
+                bottom = min(target.region[3], box["top"] + box["height"] + 7)
+                marker = self._annotation(
+                    "box", {"x": x, "y": y, "w": right - x, "h": bottom - y}, target
+                )
+                # The hint stays up. Leave a full refresh interval for the box to clear.
+                delay = 0.90
+            if marker or new_hint or self.overlay.state["status"] != lesson.heading:
+                self._show_step(lesson, marker)
+        cancel.wait(min(delay, max(0, lesson.until - clock())))
 
     def _turn(self, gen):
         with self._wake:
@@ -753,14 +1022,18 @@ class Daemon:
             s = self.session
             target, cancel, previous = self._target, self._cancel, self._previous
             self._previous = None
-            if s["turns"] >= s["max_steps"]:
+            rerouting, deadline = self._rerouting, self._plan_until
+            if (rerouting or not self._lesson) and s["turns"] >= s["max_steps"]:
                 raise Unsafe("Step budget reached")
             if not self.overlay.alive():
                 raise Unsafe("Controls unavailable")
             if previous:
                 s["phase"] = "waiting_app"
                 self.overlay.set_status("waiting for app", items=[], say=None)
-        data, digest, observe_ms = self._observe(target, cancel, previous)
+            lesson = None if rerouting else self._lesson
+        if lesson:
+            return self._practise(gen, lesson, target, cancel)
+        data, digest, observe_ms = self._observe(target, cancel, previous, deadline)
         pos = capture.cursor_pos()
         with self._wake:
             if not self._live(gen):
@@ -793,7 +1066,18 @@ class Daemon:
             point, expected = self._point, self._expected
         if point or expected:
             bounds = capture.exact_line(data, point or expected)
-            fresh = bool(bounds and not cancel.is_set() and target.photo()[1] == digest)
+            fresh = False
+            if bounds and not cancel.is_set():
+                latest, new_digest = target.photo()
+                fresh = new_digest == digest
+                if point and not fresh and not cancel.is_set():
+                    # Read-only pointing may reacquire once. Never retarget an input.
+                    bounds = capture.exact_line(latest, point)
+                    fresh = bool(
+                        bounds
+                        and not cancel.is_set()
+                        and target.photo()[1] == new_digest
+                    )
             with self._wake:
                 if not self._live(gen):
                     return
@@ -817,7 +1101,11 @@ class Daemon:
         with self._wake:
             if not self._live(gen):
                 return
-            local_cmd = self._local_command()
+            local_cmd = self._shared_command
+            if local_cmd and local_cmd != self._local_command():
+                raise Unsafe(
+                    "Local command expired. Repeat it with a direction. No image sent."
+                )
         if local_cmd:
             kind, params = local_cmd["kind"], dict(local_cmd["params"])
             if kind == "clear":
@@ -848,12 +1136,20 @@ class Daemon:
         with self._wake:
             if not self._live(gen):
                 return
+            if s["local_only"]:
+                raise Unsafe("This task is local-only. No image sent.")
             recent = [
                 (e["kind"], e.get("status"))
                 for e in self.events
                 if e["type"] == "action"
             ][-6:]
             context = (dict(s), recent, list(self._corrections), expected)
+            coach = s["coach"]
+            system = COACH_PROMPT if coach else SYSTEM_PROMPT
+            if rerouting:
+                goal = self._corrections[-1] if self._corrections else s["task"]
+                context = (dict(s, task=goal), [], [], "")
+                system += "\nThe learner is stuck. Find another route to the same goal from this layout. If only the first control is clear, give a hint."
         prompt, images = self._build_request(target, data, pos, *context)
         if cancel.is_set():
             return
@@ -861,18 +1157,25 @@ class Daemon:
         with self._wake:
             if not self._live(gen) or not self.overlay.alive():
                 return
+            if coach and self.brain.provider != coach:
+                raise Unsafe("The selected provider changed. Nothing shared.")
+            if rerouting and clock() >= deadline:
+                raise Unsafe("Planning expired. Nothing shared.")
             s["turns"] += 1
             s["phase"] = "thinking"
-            self.overlay.set_status("thinking")
+            if rerouting:
+                self.overlay.set_status("thinking", task="Finding another route…")
+            else:
+                self.overlay.set_status("thinking")
             m["prepare_ms"] = round((clock() - start) * 1000, 1)
             m["images"] += len(images)
             m["image_bytes"] += sum(len(i["data"]) for i in images)
-            m["prompt_bytes"] += len((SYSTEM_PROMPT + prompt).encode())
+            m["prompt_bytes"] += len((system + prompt).encode())
             m["requests"] += 1
             model, effort = s["model"], s["effort"]
         t0 = clock()
         handle = self.brain.stream(
-            system=SYSTEM_PROMPT,
+            system=system,
             prompt=prompt,
             images=images,
             model=model,
@@ -903,10 +1206,37 @@ class Daemon:
             self.brain.release(handle.rid)
         if not final or final.get("aborted") or final.get("reason") != "stop":
             raise Unsafe("Incomplete model turn. No proposal executed.")
-        actions = [parse_line(line) for line in text.splitlines() if line.strip()]
-        if not actions or len(actions) > 10:
-            raise Unsafe("Missing or excessive actions")
+        if coach:
+            plan = json.loads(text, object_pairs_hook=unique_keys)
+            if not isinstance(plan, dict) or plan.keys() not in (
+                {"lesson"},
+                {"hint"},
+                {"ask"},
+            ):
+                raise Unsafe("Expected a lesson, a hint or a question, not an action.")
+            if "lesson" in plan:
+                lesson = Lesson.from_plan(plan["lesson"], digest, target)
+            elif "hint" in plan:
+                lesson = Lesson.from_plan(plan["hint"], digest, target, hint_only=True)
+            else:
+                question = plan["ask"]
+                if (
+                    not isinstance(question, str)
+                    or not question.strip()
+                    or not question.isprintable()
+                    or len(question) > 180
+                ):
+                    raise Unsafe("Invalid coaching question")
+            actions = []
+        else:
+            actions = [parse_line(line) for line in text.splitlines() if line.strip()]
+            if not actions or len(actions) > 10:
+                raise Unsafe("Missing or excessive actions")
         kinds = [a["kind"] for a in actions]
+        physical = any(k in PHYSICAL for k in kinds)
+        # A reply can beat the takeover watcher's next sample. Check before review,
+        # not during it: the user has to move the pointer to reach Allow once.
+        moved = physical and capture.cursor_pos() != pos
         with self._wake:
             if not self._live(gen):
                 return
@@ -920,13 +1250,43 @@ class Daemon:
                         totals[k] = totals.get(k, 0) + v
                 m["usage"] = totals
             self.add_event("turn", n=s["turns"], ms=m["stream_ms"])
-            if any(k in PHYSICAL for k in kinds):
+            if coach:
+                if not lesson:
+                    self._pause(question)
+                    return
+                if lesson.speculative_hint:
+                    self._pause(
+                        "I can’t confirm a match. What other options can you show?"
+                    )
+                    return
+                if not rerouting:
+                    self._begin_practice(lesson)
+                    return
+                if (
+                    clock() >= self._plan_until
+                    or not self.overlay.alive()
+                    or lesson.steps == self._lesson.steps
+                    or lesson.steps[0][0] == self._lesson.steps[self._lesson.index][0]
+                ):
+                    raise Unsafe("No new starting point.")
+                lesson.begin()
+                lesson.until = self._plan_until
+                self.overlay.set_status(
+                    "checking", task="Checking the new starting point…"
+                )
+            elif physical:
+                if moved:
+                    self._pause("You took over. Continue when ready.")
+                    self.add_event("takeover")
+                    return
                 if len(actions) != 1:
                     raise Unsafe("Only one input proposal per fresh observation")
                 self._propose(actions[0], digest, pos, gen, data=data)
                 return
             if s["mode"] == "watch" and any(k in ("draw", "label") for k in kinds):
                 raise Unsafe("Watch mode cannot draw")
+        if rerouting:
+            return self._practise(gen, lesson, target, cancel)
         if (
             any(k in ("draw", "label", "done") for k in kinds)
             and target.photo()[1] != digest
@@ -1010,7 +1370,21 @@ class Daemon:
                 ):
                     self.stop_session("review expired or overlay lost")
                     continue
-                watching = self.session["state"] == "working"
+                # In a local lesson the user is the sole actor. Their mouse is expected.
+                watching = self.session["state"] == "working" and (
+                    not self._lesson or self._rerouting
+                )
+                if self._plan_until is not None and clock() >= self._plan_until:
+                    self._pause(
+                        "Planning timed out. Continue with the previous lesson."
+                    )
+                    continue
+                if (
+                    self.session["phase"] == "practising"
+                    and clock() >= self._lesson.until
+                ):
+                    self._pause("Lesson timed out. Continue to pick and share again.")
+                    continue
                 cancel = self._cancel
                 expected = self.input.expected_pos
             if anchor:
@@ -1204,12 +1578,17 @@ class Daemon:
                         "no_overlay",
                         "expect_text",
                         "point",
+                        "lesson",
+                        "coach",
+                        "local_only",
                     )
                     if req.get(k) is not None
                 }
                 result = self.start_session(
                     req["instruction"], peer_pid=peer_pid, **opts
                 )
+            elif cmd in ("why", "repeat"):
+                result = self._explain(repeat=cmd == "repeat")
             elif cmd == "control":
                 self.control(req["nonce"], req["choice"])
             elif cmd == "stop":

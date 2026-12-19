@@ -1,2 +1,4 @@
-include BENCHMARK.md SECURITY.md CONTRIBUTING.md
-include tests/*.py
+include BENCHMARK.md COMPARISON.md SECURITY.md CONTRIBUTING.md
+include docs/guide.md docs/lessons.md docs/brand/waymoth.jpg
+recursive-include docs/evidence *.png *.json *.gif
+include tests/*.py tests/underwing.jpg

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "waymoth"
 dynamic = ["version"]
-description = "Point out controls on Hyprland, or propose one desktop action at a time for review."
+description = "A Hyprland desktop guide with local OCR lessons and one-action-at-a-time review."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-only"
@@ -30,4 +30,4 @@ include-package-data = false
 version = {attr = "waymoth.__version__"}
 
 [tool.setuptools.package-data]
-waymoth = ["llm_bridge.mjs", "overlay_qml/*.qml"]
+waymoth = ["llm_bridge.mjs", "overlay_qml/*.qml", "overlay_qml/underwing.png"]
